@@ -173,4 +173,8 @@ class SMPL(object):
         self.joint_regressor = self.orig_joint_regressor
 
 smpl_x = SMPLX()
-smpl = SMPL()
+# ponytail: SMPL layer is unused by MUC (SMPL-X only); don't crash if chumpy/SMPL_*.pkl are absent
+try:
+    smpl = SMPL()
+except Exception:
+    smpl = None

@@ -5,7 +5,13 @@ from common.pose_nets.layer import make_conv_layers, make_linear_layers, make_de
 from common.utils.transforms import sample_joint_features, soft_argmax_2d, soft_argmax_3d
 from common.utils.human_models import smpl_x
 from common.pose_nets.config import cfg
-from mmcv.ops.roi_align import roi_align
+# ponytail: drop mmcv-full dependency; torchvision.ops.roi_align is avg-pool identical
+try:
+    from mmcv.ops.roi_align import roi_align
+except ImportError:
+    from torchvision.ops import roi_align as _tv_roi_align
+    def roi_align(inp, rois, output_size, spatial_scale=1.0, sampling_ratio=0, pool_mode='avg', aligned=False):
+        return _tv_roi_align(inp, rois, output_size, spatial_scale=spatial_scale, sampling_ratio=sampling_ratio, aligned=aligned)
 import torchvision.models as models
 
 class PositionNet(nn.Module):

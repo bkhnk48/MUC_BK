@@ -12,7 +12,6 @@ from common.pose_nets.config import cfg
 from common.pose_nets.layer import make_conv_layers, make_linear_layers
 from common.pose_nets.module import UNet, UVOut
 from common.pose_nets.module import FaceRoI
-from pytorchltr.loss import LambdaNDCGLoss2
 from common.pose_nets.loss import CoordLoss, ParamLoss, CELoss
 
 
@@ -97,15 +96,15 @@ class Fusion_Net(nn.Module):
         self.loss_fuc = torch.nn.L1Loss()
         self.loss_fuc_rank = KLDivergenceLoss()
         self.coord_loss = CoordLoss()
-                
-        uv_map_mask = cv2.resize(cv2.imread(cfg.uv_mask_path), cfg.input_body_uv_shape)
-        self.uv_map_mask = (torch.tensor(uv_map_mask) / 255).permute(2, 0, 1)
-        self.uv_mesh = trimesh.load(cfg.uv_mesh_path)
-        self.uv_mesh.merge_vertices(merge_tex=True)
-        self.uv_mesh_vt = self.uv_mesh.visual.uv
-        self.uv_mesh_vt[:,1] = 1 - self.uv_mesh_vt[:,1]
-        self.uv_mesh_vt = (self.uv_mesh_vt * self.uv_map_mask.shape[1]).astype(np.int16)
-        
+        # ponytail: only load UV assets when srn_loss is active
+        if getattr(cfg, 'srn_loss', False):
+            uv_map_mask = cv2.resize(cv2.imread(cfg.uv_mask_path), cfg.input_body_uv_shape)
+            self.uv_map_mask = (torch.tensor(uv_map_mask) / 255).permute(2, 0, 1)
+            self.uv_mesh = trimesh.load(cfg.uv_mesh_path)
+            self.uv_mesh.merge_vertices(merge_tex=True)
+            self.uv_mesh_vt = self.uv_mesh.visual.uv
+            self.uv_mesh_vt[:,1] = 1 - self.uv_mesh_vt[:,1]
+            self.uv_mesh_vt = (self.uv_mesh_vt * self.uv_map_mask.shape[1]).astype(np.int16)
         self.uv_head_bbox = [0, 0, cfg.input_face_uv_shape[1], cfg.input_face_uv_shape[0]]
         
         
@@ -213,15 +212,16 @@ class Fusion_Net(nn.Module):
         view_count = 0
         for view in multi_view_inputs.keys():
             single_loss, single_out = self.encoder(multi_view_inputs[view], 
-                                                   multi_view_targets[view], 
-                                                   multi_view_meta_info[view], 
+                                                   multi_view_targets.get(view, {}), 
+                                                   multi_view_meta_info.get(view, {}), 
                                                    model_status)
             
-            if view_count == 0:
-                global_body_depth_joint = multi_view_targets[view]["joint_img"][:, smpl_x.pos_joint_part['body'], 2].unsqueeze(0)
-            else:
-                global_body_depth_joint = torch.cat((global_body_depth_joint, 
-                                                     multi_view_targets[view]["joint_img"][:, smpl_x.pos_joint_part['body'], 2].unsqueeze(0)), 0)
+            if model_status == 'train':
+                if view_count == 0:
+                    global_body_depth_joint = multi_view_targets[view]["joint_img"][:, smpl_x.pos_joint_part['body'], 2].unsqueeze(0)
+                else:
+                    global_body_depth_joint = torch.cat((global_body_depth_joint, 
+                                                         multi_view_targets[view]["joint_img"][:, smpl_x.pos_joint_part['body'], 2].unsqueeze(0)), 0)
             
             if model_status == 'train':
                 if view_count == 0:

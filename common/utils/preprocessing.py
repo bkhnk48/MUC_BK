@@ -313,7 +313,7 @@ def process_human_model_output(human_model_param, cam_param, do_flip, img_shape,
         if 'focal' not in cam_param or 'princpt' not in cam_param:
             assert joint_img is not None 
         else:   
-            joint_img = cam2pixel(joint_cam, cam_param['focal'], cam_param['princpt'])
+            joint_img = cam2pixel(joint_cam, cam_param['focal'], cam_param['princpt'], cam_param.get('fisheye'))
 
         joint_img_original = joint_img.copy()
 
@@ -377,7 +377,7 @@ def process_human_model_output(human_model_param, cam_param, do_flip, img_shape,
         if 'focal' not in cam_param or 'princpt' not in cam_param:
             assert joint_img is not None 
         else:   
-            joint_img = cam2pixel(joint_cam, cam_param['focal'], cam_param['princpt'])
+            joint_img = cam2pixel(joint_cam, cam_param['focal'], cam_param['princpt'], cam_param.get('fisheye'))
         
         joint_img_original = joint_img.copy()
         joint_cam = joint_cam - joint_cam[smpl.root_joint_idx, None, :]  # body root-relative
@@ -422,7 +422,7 @@ def process_human_model_output(human_model_param, cam_param, do_flip, img_shape,
         if 'focal' not in cam_param or 'princpt' not in cam_param:
             assert joint_img is not None 
         else:   
-            joint_img = cam2pixel(joint_cam, cam_param['focal'], cam_param['princpt'])
+            joint_img = cam2pixel(joint_cam, cam_param['focal'], cam_param['princpt'], cam_param.get('fisheye'))
         joint_cam = joint_cam - joint_cam[mano.root_joint_idx, None, :]  # hand root-relative
         joint_img[:, 2] = (joint_cam[:, 2].copy() / (cfg.hand_3d_size / 2) + 1) / 2. * cfg.output_hm_shape[
             0]  # hand depth discretize

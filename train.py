@@ -11,6 +11,7 @@ import torchvision.transforms as transforms
 from tqdm import tqdm
 from dataset.Human36M.Human36M import Human36M
 from dataset.RICH.RICH import RICH
+from dataset.Harmony4D.Harmony4D import Harmony4D
 from common.pose_nets.config import cfg
 from common.utils.utils import init
 from common.utils.human_models import smpl_x
@@ -28,7 +29,7 @@ def get_smplx_dic(smplx_params):
     expr = torch.zeros((batch_size, 10)).float().cuda()
     
     body_pose = smplx_params[:, :63].cuda()
-    if cfg.dataset == 'human36m':
+    if cfg.dataset in ('human36m', 'harmony4d'):
         lhand = torch.zeros((batch_size, 45)).float().cuda()
         rhand = torch.zeros((batch_size, 45)).float().cuda()
         jaw = torch.zeros((batch_size, 3)).float().cuda()
@@ -60,7 +61,7 @@ def get_eval(gt_dict, pred_dict):
         eval_joints_list = (1, 2, 3, 4, 5, 6, 8, 9, 11, 12, 13, 14, 15, 16)
         joint_gt_body = np.dot(human36m_J17_regressor, gt_mesh)[eval_joints_list, :]
         joint_out_body = np.dot(human36m_J17_regressor, pred_mesh)[eval_joints_list, :]
-    elif cfg.dataset == 'rich':
+    else:
         joint_gt_body = np.dot(smpl_x.j14_regressor, gt_mesh)
         joint_out_body = np.dot(smpl_x.j14_regressor, pred_mesh)
     
@@ -90,8 +91,11 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument('--gpu', type=str, dest='gpu_ids', default='0')
     parser.add_argument('--lr', type=str, dest='lr', default='3e-5')
-    parser.add_argument('--dataset', type=str, choices=['human36m', 'rich'])
+    parser.add_argument('--dataset', type=str, choices=['human36m', 'rich', 'harmony4d'])
     parser.add_argument('--num_thread', type=int, default=8)
+    parser.add_argument('--batch_size', type=int, default=4)
+    parser.add_argument('--num_views', type=int, default=4)
+    parser.add_argument('--sample_interval', type=int, default=0)
     parser.add_argument('--end_epoch', type=int, default=50)
     parser.add_argument('--froze', action=argparse.BooleanOptionalAction)
     parser.add_argument('--jrn_loss', action=argparse.BooleanOptionalAction)
@@ -237,6 +241,9 @@ if __name__ == "__main__":
     cfg.set_args(args.gpu_ids, args.lr)
     cfg.set_additional_args(
         num_thread=args.num_thread,
+        train_batch_size=args.batch_size,
+        num_views=args.num_views,
+        sample_interval=args.sample_interval or None,
         encoder_setting=args.encoder_setting,
         end_epoch=args.end_epoch,
         jrn_loss=args.jrn_loss,
@@ -256,7 +263,7 @@ if __name__ == "__main__":
     encoder = get_model('test')
     # encoder = DataParallel(encoder)
     print('### Loading pretrained model from {}'.format(cfg.pretrained_model_path))
-    ckpt = torch.load(cfg.pretrained_model_path)
+    ckpt = torch.load(cfg.pretrained_model_path, map_location='cpu', weights_only=False)
     
     from collections import OrderedDict
     new_state_dict = OrderedDict()
@@ -303,6 +310,18 @@ if __name__ == "__main__":
                                                   batch_size=1, 
                                                   num_workers=args.num_thread, 
                                                   drop_last=False)
+    elif cfg.dataset == 'harmony4d':
+        train_set = Harmony4D(transforms.ToTensor(), 'train')
+        test_set = Harmony4D(transforms.ToTensor(), 'test')
+        train_loader = torch.utils.data.DataLoader(train_set,
+                                                   batch_size=cfg.train_batch_size,
+                                                   num_workers=args.num_thread,
+                                                   shuffle=True,
+                                                   drop_last=len(train_set) >= cfg.train_batch_size)
+        test_loader = torch.utils.data.DataLoader(test_set,
+                                                  batch_size=1,
+                                                  num_workers=args.num_thread,
+                                                  drop_last=False)
         
         
     # optimizer
@@ -316,7 +335,7 @@ if __name__ == "__main__":
         train(net, train_loader)
         if epoch % 5 == 0:
             torch.save(net.state_dict(), ckpt_path.replace('.pt', f'_{epoch}.pt'))
-        if cfg.dataset == 'human36m':
+        if cfg.dataset in ('human36m', 'harmony4d'):
             mpvpe, mpjpe = eval(net, test_loader)
             if mpvpe < best_mpvpe:
                 best_mpvpe = mpvpe

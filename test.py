@@ -12,6 +12,7 @@ import torchvision.transforms as transforms
 from tqdm import tqdm
 from dataset.Human36M.Human36M import Human36M
 from dataset.RICH.RICH import RICH
+from dataset.Harmony4D.Harmony4D import Harmony4D
 from common.utils.human_models import smpl_x
 from common.pose_nets.config import cfg
 from common.utils.utils import init
@@ -157,7 +158,12 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument('--gpu', type=str, dest='gpu_ids', default='0')
     parser.add_argument('--lr', type=str, dest='lr', default='3e-5')
-    parser.add_argument('--dataset', type=str, choices=['human36m', 'rich'])
+    parser.add_argument('--dataset', type=str, choices=['human36m', 'rich', 'harmony4d'])
+    parser.add_argument('--ckpt', type=str, default='')
+    parser.add_argument('--mesh_dir', type=str, default='./results/meshes')
+    parser.add_argument('--num_views', type=int, default=4)
+    parser.add_argument('--sample_interval', type=int, default=0)
+    parser.add_argument('--max_samples', type=int, default=0)
     parser.add_argument('--num_thread', type=int, default=8)
     parser.add_argument('--end_epoch', type=int, default=50)
     parser.add_argument('--froze', action=argparse.BooleanOptionalAction)
@@ -208,7 +214,9 @@ def eval(net, test_set):
                          'pa_mpjpe_body': [], 'pa_mpjpe_hand': []}
     }
     
-    mesh_save_path = "/public_bme/data/zhuyt1128/smpl_mesh/"
+    mesh_save_path = args.mesh_dir.rstrip('/') + '/'
+    for sub in ('gt', 'fusion', 'single'):
+        os.makedirs(mesh_save_path + sub, exist_ok=True)
     
     net.eval()
     with tqdm(total=len(test_set)) as pbar:
@@ -245,12 +253,10 @@ def eval(net, test_set):
             
             # evaluate single view results
             single_smplx_dicts = []
+            view_count = 0
             for key in out.keys():
-                view_count = 0
                 if "view_" in key:
-                    # print(out[key].keys())
-                    
-                    if cfg.dataset == 'human36m':
+                    if cfg.dataset in ('human36m', 'harmony4d'):
                         single_smplx_param = out[key]["smplx_body_pose"]
                     else:
                         # print(out[key]["smplx_body_pose"].shape)
@@ -290,7 +296,7 @@ def eval(net, test_set):
             pbar.update(1)
             
             test_count += 1
-            if test_count == 1:
+            if args.max_samples > 0 and test_count >= args.max_samples:
                 break
     
     return results
@@ -303,6 +309,8 @@ if __name__ == "__main__":
     cfg.set_args(args.gpu_ids, args.lr)
     cfg.set_additional_args(
         num_thread=args.num_thread,
+        num_views=args.num_views,
+        sample_interval=args.sample_interval or None,
         encoder_setting=args.encoder_setting,
         end_epoch=args.end_epoch,
         jrn_loss=args.jrn_loss,
@@ -322,7 +330,7 @@ if __name__ == "__main__":
     encoder = get_model('test')
     # encoder = DataParallel(encoder)
     print('### Loading pretrained model from {}'.format(cfg.pretrained_model_path))
-    ckpt = torch.load(cfg.pretrained_model_path)
+    ckpt = torch.load(cfg.pretrained_model_path, map_location='cpu', weights_only=False)
     
     from collections import OrderedDict
     new_state_dict = OrderedDict()
@@ -334,11 +342,11 @@ if __name__ == "__main__":
     encoder.load_state_dict(new_state_dict, strict=False)
     
     net = Fusion_Net(encoder, cfg.dataset)
-    # best RICH checkpoint
-    if cfg.dataset == 'human36m':
-        net.load_state_dict(torch.load('human36m.pt'))
-    elif cfg.dataset == 'rich':
-        net.load_state_dict(torch.load('rich.pt'))
+    ckpt_file = args.ckpt or f'{cfg.dataset}.pt'
+    if os.path.isfile(ckpt_file):
+        net.load_state_dict(torch.load(ckpt_file, map_location='cpu', weights_only=False))
+    else:
+        print(f'### Warning: {ckpt_file} not found, evaluating un-finetuned Fusion_Net')
     net = net.cuda()
     
     
@@ -349,6 +357,13 @@ if __name__ == "__main__":
         test_loader = torch.utils.data.DataLoader(test_set, 
                                                   batch_size=8, 
                                                   num_workers=args.num_thread, 
+                                                  drop_last=False)
+    elif cfg.dataset == 'harmony4d':
+        test_set = Harmony4D(transforms.ToTensor(), 'test')
+
+        test_loader = torch.utils.data.DataLoader(test_set,
+                                                  batch_size=1,
+                                                  num_workers=args.num_thread,
                                                   drop_last=False)
     else:
         train_set = RICH(transforms.ToTensor(), 'train')

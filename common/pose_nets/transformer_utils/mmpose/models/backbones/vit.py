@@ -7,10 +7,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.utils.checkpoint as checkpoint
 
-from timm.models.layers import drop_path, to_2tuple, trunc_normal_
+try:
+    from timm.layers import drop_path, to_2tuple, trunc_normal_
+except ImportError:
+    from timm.models.layers import drop_path, to_2tuple, trunc_normal_
 
-from ..builder import BACKBONES
-from .base_backbone import BaseBackbone
+# ponytail: allow standalone ViT import without mmcv/mmpose on Colab
+try:
+    from ..builder import BACKBONES
+    from .base_backbone import BaseBackbone
+    _register_backbone = BACKBONES.register_module()
+except ImportError:
+    BaseBackbone = nn.Module
+    _register_backbone = lambda cls: cls
 from einops import repeat
 
 class DropPath(nn.Module):
@@ -172,7 +181,7 @@ class HybridEmbed(nn.Module):
         return x
 
 
-@BACKBONES.register_module()
+@_register_backbone
 class ViT(BaseBackbone):
 
     def __init__(self,

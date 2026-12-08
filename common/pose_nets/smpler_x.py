@@ -8,8 +8,13 @@ from common.pose_nets.config import cfg
 from common.pose_nets.loss import CoordLoss, ParamLoss, CELoss
 import math
 import copy
-from mmpose.models import build_posenet
-from mmcv import Config
+import os
+import importlib.util
+try:
+    from mmpose.models import build_posenet
+    from mmcv import Config
+except ImportError:
+    build_posenet, Config = None, None
 
 class Model(nn.Module):
     def __init__(self, encoder, body_position_net, body_rotation_net, box_net, hand_position_net, hand_roi_net,
@@ -458,8 +463,26 @@ def init_weights(m):
 def get_model(mode):
 
     # body
-    vit_cfg = Config.fromfile(cfg.encoder_config_file)
-    vit = build_posenet(vit_cfg.model)
+    if build_posenet is not None and Config is not None:
+        vit_cfg = Config.fromfile(cfg.encoder_config_file)
+        vit = build_posenet(vit_cfg.model)
+        encoder = vit.backbone
+    else:
+        # ponytail: load ViT directly without mmcv/mmpose so Colab runs on stock PyTorch 2.x
+        vit_path = os.path.join(cfg.root_dir, 'common', 'pose_nets', 'transformer_utils', 'mmpose', 'models', 'backbones', 'vit.py')
+        spec = importlib.util.spec_from_file_location('_muc_vit', vit_path)
+        vit_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vit_mod)
+        vit_specs = {
+            'base': dict(embed_dim=768, depth=12, num_heads=12, drop_path_rate=0.3),
+            'large': dict(embed_dim=1024, depth=24, num_heads=16, drop_path_rate=0.5),
+            'huge': dict(embed_dim=1280, depth=32, num_heads=16, drop_path_rate=0.55),
+        }
+        encoder = vit_mod.ViT(
+            img_size=(256, 192), patch_size=16, ratio=1, use_checkpoint=False,
+            mlp_ratio=4, qkv_bias=True, **vit_specs[cfg.encoder_setting]
+        )
+        vit = encoder
     body_position_net = PositionNet('body', feat_dim=cfg.feat_dim)
     body_rotation_net = BodyRotationNet(feat_dim=cfg.feat_dim)
     box_net = BoxNet(feat_dim=cfg.feat_dim)
@@ -492,8 +515,6 @@ def get_model(mode):
 
         # face
         face_regressor.apply(init_weights)
-
-    encoder = vit.backbone
 
     model = Model(encoder, body_position_net, body_rotation_net, box_net, hand_position_net, hand_roi_net, hand_rotation_net,
                   face_regressor)

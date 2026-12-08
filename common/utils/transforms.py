@@ -7,11 +7,20 @@ from torch.nn import functional as F
 from common.utils.geometry import rotation_matrix_to_angle_axis
 
 
-def cam2pixel(cam_coord, f, c):
-    x = cam_coord[:, 0] / cam_coord[:, 2] * f[0] + c[0]
-    y = cam_coord[:, 1] / cam_coord[:, 2] * f[1] + c[1]
-    z = cam_coord[:, 2]
-    return np.stack((x, y, z), 1)
+def cam2pixel(cam_coord, f, c, fisheye=None):
+    z = np.where(np.abs(cam_coord[:, 2]) < 1e-6, 1e-6, cam_coord[:, 2])
+    a = cam_coord[:, 0] / z
+    b = cam_coord[:, 1] / z
+    if fisheye is not None:
+        k1, k2, k3, k4 = fisheye
+        r = np.sqrt(a * a + b * b)
+        theta = np.arctan(r)
+        theta_d = theta * (1 + k1 * theta**2 + k2 * theta**4 + k3 * theta**6 + k4 * theta**8)
+        scale = np.where(r > 1e-9, theta_d / np.where(r > 1e-9, r, 1.0), 1.0)
+        a, b = scale * a, scale * b
+    x = a * f[0] + c[0]
+    y = b * f[1] + c[1]
+    return np.stack((x, y, cam_coord[:, 2]), 1)
 
 
 def pixel2cam(pixel_coord, f, c):
