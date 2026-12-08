@@ -24,24 +24,26 @@ from common.utils.transforms import rigid_align
 COCO17_FROM_SMPLX137 = [24, 22, 23, 20, 21, 8, 9, 10, 11, 12, 13, 1, 2, 3, 4, 5, 6]
 
 
-def detect_persons(detector, frame_rgb, max_people=2, score_thr=0.5):
-    """Detect up to max_people [x, y, w, h] bboxes using torchvision Faster R-CNN."""
-    t = torch.from_numpy(frame_rgb).permute(2, 0, 1).float().cuda() / 255.0
-    out = detector([t])[0]
-    keep = (out['labels'] == 1) & (out['scores'] >= score_thr)  # COCO class 1 = person
-    boxes = out['boxes'][keep].detach().cpu().numpy()
-    scores = out['scores'][keep].detach().cpu().numpy()
-    if len(boxes) == 0:
-        return []
-    # Prefer top-scoring largest boxes
-    order = np.argsort(-scores)
-    h, w = frame_rgb.shape[:2]
-    xywh = []
-    for x1, y1, x2, y2 in boxes[order[:max_people]]:
-        b = process_bbox(np.array([x1, y1, x2 - x1, y2 - y1], dtype=np.float32), w, h, ratio=cfg.bbox_ratio)
-        if b is not None:
-            xywh.append(b)
-    return xywh
+def detect_persons_batch(detector, frames_rgb, max_people=2, score_thr=0.5, chunk=10):
+    """Batched person detection across views (fast on A100)."""
+    outs = []
+    for i in range(0, len(frames_rgb), chunk):
+        batch = [torch.from_numpy(f).permute(2, 0, 1).float().cuda() / 255.0 for f in frames_rgb[i:i + chunk]]
+        with torch.amp.autocast('cuda', dtype=torch.bfloat16):
+            outs.extend(detector(batch))
+    all_boxes = []
+    for fr, out in zip(frames_rgb, outs):
+        keep = (out['labels'] == 1) & (out['scores'] >= score_thr)
+        boxes = out['boxes'][keep].detach().float().cpu().numpy()
+        scores = out['scores'][keep].detach().float().cpu().numpy()
+        h, w = fr.shape[:2]
+        xywh = []
+        for x1, y1, x2, y2 in boxes[np.argsort(-scores)[:max_people]]:
+            b = process_bbox(np.array([x1, y1, x2 - x1, y2 - y1], dtype=np.float32), w, h, ratio=cfg.bbox_ratio)
+            if b is not None:
+                xywh.append(b)
+        all_boxes.append(xywh)
+    return all_boxes
 
 
 def crop_to_tensor(frame_rgb, bbox, to_tensor):
@@ -127,6 +129,8 @@ def build_net(encoder_setting, muc_ckpt, srn_loss=False):
 @torch.no_grad()
 def infer_sequence(net, smplx_layer, detector, video_dir, gt_zip='', out_path='',
                    stride=1, max_frames=0, max_people=2):
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
     videos = sorted(glob.glob(os.path.join(video_dir, '*.mp4')))
     assert len(videos) >= 2, f'Need >= 2 .mp4 videos in {video_dir}, found {len(videos)}'
     to_tensor = transforms.ToTensor()
@@ -148,17 +152,24 @@ def infer_sequence(net, smplx_layer, detector, video_dir, gt_zip='', out_path=''
         if len(frames) < 2:
             break
 
-        view_crops, view_poses = [], []
-        for fr in frames:
-            boxes = detect_persons(detector, fr, max_people=max_people)
-            crops, poses = [], []
+        boxes_per_view = detect_persons_batch(detector, frames, max_people=max_people)
+        flat_crops, counts = [], []
+        for fr, boxes in zip(frames, boxes_per_view):
+            counts.append(len(boxes))
             for b in boxes:
-                img_t = crop_to_tensor(fr, b, to_tensor)
-                _, sout = net.encoder({'img': img_t}, {}, {}, 'test')
-                crops.append(img_t)
-                poses.append(sout['smplx_body_pose'][0].detach().cpu().numpy())
-            view_crops.append(crops)
-            view_poses.append(poses)
+                flat_crops.append(crop_to_tensor(fr, b, to_tensor))
+        if not flat_crops:
+            continue
+
+        # Single batched encoder pass across all views & people for cross-view pose matching
+        _, sout = net.encoder({'img': torch.cat(flat_crops, dim=0)}, {}, {}, 'test')
+        flat_poses = sout['smplx_body_pose'].detach().cpu().numpy()
+
+        view_crops, view_poses, offset = [], [], 0
+        for cnt in counts:
+            view_crops.append(flat_crops[offset:offset + cnt])
+            view_poses.append(list(flat_poses[offset:offset + cnt]))
+            offset += cnt
 
         ref_v = int(np.argmax([len(c) for c in view_crops]))
         n_people = len(view_crops[ref_v])
