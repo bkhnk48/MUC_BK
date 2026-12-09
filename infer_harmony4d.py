@@ -163,6 +163,41 @@ def _fmt(v):
     return 'N/A' if (isinstance(v, float) and np.isnan(v)) else round(v, 2)
 
 
+def load_gvhmr_tracks(video_dir, cam_names):
+    """Load GVHMR camXX_tracking.pt -> {cam_idx: [bbx_xyxy (T,4) float32, ...]}."""
+    tracks = {}
+    for ci, cname in enumerate(cam_names):
+        p = os.path.join(video_dir, f'{cname}_tracking.pt')
+        if not os.path.isfile(p):
+            continue
+        tr = torch.load(p, map_location='cpu', weights_only=False)
+        boxes_list = []
+        for pid in sorted(tr.keys()):
+            d = tr[pid]
+            if isinstance(d, dict) and 'bbx_xyxy' in d:
+                boxes_list.append(d['bbx_xyxy'].detach().cpu().numpy().astype(np.float32))
+        if boxes_list:
+            tracks[ci] = boxes_list
+    return tracks
+
+
+def boxes_from_gvhmr_tracks(tracks, frames_rgb, fidx, max_people=2):
+    """Extract processed [x, y, w, h] bboxes at frame fidx from GVHMR tracks."""
+    all_boxes = []
+    for ci, fr in enumerate(frames_rgb):
+        h, w = fr.shape[:2]
+        xywh = []
+        for bbx in tracks.get(ci, [])[:max_people]:
+            if fidx < len(bbx):
+                x1, y1, x2, y2 = bbx[fidx]
+                if np.isfinite([x1, y1, x2, y2]).all() and x2 > x1 and y2 > y1:
+                    b = process_bbox(np.array([x1, y1, x2 - x1, y2 - y1], dtype=np.float32), w, h, ratio=cfg.bbox_ratio)
+                    if b is not None:
+                        xywh.append(b)
+        all_boxes.append(xywh)
+    return all_boxes
+
+
 def detect_persons_batch(detector, frames_rgb, max_people=2, score_thr=0.5, det_width=960, chunk=10):
     """Downscale 4K -> det_width + uint8 PCIe transfer before Faster R-CNN (60x less CPU/PCIe)."""
     outs, scales = [], []
@@ -302,8 +337,8 @@ def build_net(encoder_setting, muc_ckpt, srn_loss=False):
 
 @torch.no_grad()
 def infer_sequence_bruteforce(net, smplx_layer, detector, video_dir, gt_zip,
-                              action_name='', protocol='MUC_rich_base',
-                              stride=1, max_frames=0, max_people=2):
+                              action_name='', protocol='MUC_rich_base_gvhmr_bbox',
+                              stride=1, max_frames=0, max_people=2, use_gvhmr_tracks=True):
     """Run 1 batched encoder pass per frame across all cams, then brute-force evaluate ALL (Master, Slave) pairs."""
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
@@ -313,6 +348,12 @@ def infer_sequence_bruteforce(net, smplx_layer, detector, video_dir, gt_zip,
     V = len(videos)
     assert V >= 2, f'Need >= 2 .mp4 videos in {video_dir}, found {V}'
     action = action_name or os.path.basename(video_dir.rstrip('/\\'))
+
+    gvhmr_tracks = load_gvhmr_tracks(video_dir, cam_names) if use_gvhmr_tracks else {}
+    if gvhmr_tracks:
+        print(f'{action}: using GVHMR tracking bboxes for {len(gvhmr_tracks)}/{V} cams (no Faster R-CNN)')
+    elif detector is None:
+        raise ValueError(f'No cam*_tracking.pt found in {video_dir} and detector is None')
 
     gt_poses = load_gt_poses3d(gt_zip)
     subjects = sorted(next(iter(gt_poses.values())).keys())
@@ -341,7 +382,10 @@ def infer_sequence_bruteforce(net, smplx_layer, detector, video_dir, gt_zip,
             if ts not in gt_poses:
                 continue
 
-            boxes_per_view = detect_persons_batch(detector, frames, max_people=max_people)
+            if gvhmr_tracks:
+                boxes_per_view = boxes_from_gvhmr_tracks(gvhmr_tracks, frames, fidx, max_people=max_people)
+            else:
+                boxes_per_view = detect_persons_batch(detector, frames, max_people=max_people)
             flat_crops, counts = [], []
             for fr, boxes in zip(frames, boxes_per_view):
                 counts.append(len(boxes))
@@ -526,17 +570,19 @@ def main():
     p.add_argument('--action', type=str, default='')
     p.add_argument('--stride', type=int, default=1)
     p.add_argument('--max_frames', type=int, default=0)
+    p.add_argument('--use_gvhmr_tracks', action=argparse.BooleanOptionalAction, default=True)
     p.add_argument('--out_dir', type=str, default='results')
     args = p.parse_args()
 
     net = build_net(args.encoder_setting, args.ckpt, srn_loss=False)
     smplx_layer = copy.deepcopy(smpl_x.layer['neutral']).cuda()
-    detector = torchvision.models.detection.fasterrcnn_mobilenet_v3_large_fpn(weights='DEFAULT').cuda().eval()
+    detector = None if args.use_gvhmr_tracks else torchvision.models.detection.fasterrcnn_mobilenet_v3_large_fpn(weights='DEFAULT').cuda().eval()
 
+    proto = f'MUC_rich_{args.encoder_setting}' + ('_gvhmr_bbox' if args.use_gvhmr_tracks else '')
     reports = infer_sequence_bruteforce(
         net, smplx_layer, detector, args.video_dir, args.gt_zip,
-        action_name=args.action, protocol=f'MUC_rich_{args.encoder_setting}',
-        stride=args.stride, max_frames=args.max_frames,
+        action_name=args.action, protocol=proto,
+        stride=args.stride, max_frames=args.max_frames, use_gvhmr_tracks=args.use_gvhmr_tracks,
     )
     action = args.action or os.path.basename(args.video_dir.rstrip('/\\'))
     for subj, rows in reports.items():
